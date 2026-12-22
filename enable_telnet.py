@@ -3,7 +3,11 @@
 Enable or disable Telnet on FiberHome HG5585F CT (China Telecom) ONT via Web AJAX API.
 
 Workflow:
-  1. POST /login.cgi as Web superadmin (session bound to client IP; must log in on port 8080 first).
+  1. Check GET /cgi-bin/ajax?ajaxmethod=get_login_user for superadmin session (`login_user == "2"`).
+     - Sessions are bound to client IP (no cookies needed).
+     - If not logged in: optionally try legacy POST /login.cgi when --password is provided;
+       otherwise open /html/login.html in the system browser so the user can log in once
+       (supports newer DO_WEB_LOGIN signed login firmware without porting obfuscated JS).
   2. GET /cgi-bin/ajax?ajaxmethod=web_get_brmad to read device MAC (uppercase).
   3. Derive AES-128-CBC parameters from SHA-256(MAC):
        iv  = sha256_hex[0:16]   (16 ASCII bytes)
@@ -16,9 +20,7 @@ Workflow:
 
 import argparse
 import binascii
-import getpass
 import hashlib
-import http.cookiejar
 import json
 import re
 import socket
@@ -27,6 +29,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import webbrowser
 
 
 def _aes_cbc_encrypt_hex(plaintext: str, key: str, iv: str) -> str:
@@ -82,19 +85,15 @@ def _aes_cbc_decrypt_hex(hex_text: str, key: str, iv: str) -> str:
 
 
 class HG5585FClient:
-    """HTTP client for HG5585F CT (8080 port /login.cgi + AES /cgi-bin/ajax)."""
+    """HTTP client for HG5585F CT (/cgi-bin/ajax AES-128-CBC interface)."""
 
     def __init__(self, host: str, port: int = 8080, timeout: float = 10.0) -> None:
         self.host = host
         self.port = port
         self.timeout = timeout
         self.base_url = f"http://{host}" if port == 80 else f"http://{host}:{port}"
-        cj = http.cookiejar.CookieJar()
-        # Bypass system proxy to avoid routing LAN requests through a proxy
-        self.opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
-            urllib.request.HTTPCookieProcessor(cj),
-        )
+        # Bypass system proxy; session is IP-bound so no cookies are needed
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.opener.addheaders = [("User-Agent", "Mozilla/5.0")]
 
     def _get(self, path: str) -> str:
@@ -111,10 +110,20 @@ class HG5585FClient:
         with self.opener.open(req, timeout=self.timeout) as resp:
             return resp.status, resp.read().decode("utf-8", "replace")
 
-    def login(self, username: str, password: str) -> bool:
-        body = urllib.parse.urlencode({"username": username, "psd": password})
-        status, content = self._post("/login.cgi", body)
-        return status == 200 and bool(re.search(r"main(_[A-Za-z0-9]+)?\.html", content))
+    def get_login_user_role(self) -> str:
+        try:
+            data = json.loads(self._get("/cgi-bin/ajax?ajaxmethod=get_login_user"))
+            return str(data.get("login_user", "")).strip()
+        except Exception:
+            return ""
+
+    def try_legacy_login(self, username: str, password: str) -> bool:
+        try:
+            body = urllib.parse.urlencode({"username": username, "psd": password})
+            self._post("/login.cgi", body)
+        except Exception:
+            return False
+        return self.get_login_user_role() == "2"
 
     def get_mac(self) -> str:
         data = json.loads(self._get("/cgi-bin/ajax?ajaxmethod=web_get_brmad"))
@@ -138,7 +147,6 @@ class HG5585FClient:
         enc_hex = _aes_cbc_encrypt_hex(plain, key, iv)
         _, resp_text = self._post("/cgi-bin/ajax", enc_hex)
         resp_text = resp_text.strip()
-        # Handle both plaintext JSON and hex-encoded AES ciphertext responses
         if re.fullmatch(r"[0-9A-Fa-f]+", resp_text) and len(resp_text) % 32 == 0:
             try:
                 resp_text = _aes_cbc_decrypt_hex(resp_text, key, iv).strip()
@@ -183,18 +191,23 @@ def parse_args() -> argparse.Namespace:
         "-P", "--port", type=int, default=8080, help="光猫原厂 Web 管理端口（默认: 8080）"
     )
     parser.add_argument(
-        "-u", "--user", default="telecomadmin", help="Web 超级管理员账号（默认: telecomadmin）"
+        "-u", "--user", default="telecomadmin", help="Web 超级管理员账号提示（默认: telecomadmin）"
     )
     parser.add_argument(
         "-p",
         "--password",
         default=None,
-        help="Web 超级管理员密码（不指定时将通过终端安全交互输入）",
+        help="可选：仅用于兼容旧版 /login.cgi 固件；新版固件留空即可（将拉起浏览器登录）",
     )
     parser.add_argument(
         "--disable",
         action="store_true",
         help="关闭 Telnet（提交 telnet=0）",
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="未登录时不自动打开浏览器，仅打印登录地址由用户手动打开",
     )
     parser.add_argument(
         "--telnet-port",
@@ -211,27 +224,50 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def ensure_superadmin_session(client: HG5585FClient, args: argparse.Namespace) -> bool:
+    print("[1/5] 正在检查 Web 超管登录状态 (get_login_user) ...")
+    role = client.get_login_user_role()
+    if role == "2":
+        print("      当前客户端 IP 已有超管会话 (login_user=2)，跳过登录。")
+        return True
+
+    if args.password:
+        print(f"      尝试旧版 /login.cgi 登录 ({args.user}) ...")
+        if client.try_legacy_login(args.user, args.password):
+            print("      旧版 /login.cgi 登录成功 (login_user=2)")
+            return True
+
+    login_url = f"{client.base_url}/html/login.html"
+    print(f"\n      当前未处于超管登录状态 (login_user={role!r})。")
+    print(f"      请使用浏览器打开 {login_url} 并以超管账号 ({args.user}) 登录。")
+    if not args.no_browser:
+        try:
+            webbrowser.open(login_url)
+        except Exception:
+            pass
+
+    input("      在浏览器登录成功后，回到此终端按回车继续...")
+    role = client.get_login_user_role()
+    if role != "2":
+        print(
+            f"[错误] 仍未检测到超管会话 (login_user={role!r})，请确认已在同主机浏览器完成超管登录。",
+            file=sys.stderr,
+        )
+        return False
+
+    print("      超管会话已就绪 (login_user=2)")
+    return True
+
+
 def main() -> int:
     args = parse_args()
-    password = args.password
-    if password is None:
-        password = getpass.getpass(
-            f"请输入 {args.user}@{args.host}:{args.port} 的 Web 超密: "
-        )
-
     client = HG5585FClient(host=args.host, port=args.port, timeout=args.timeout)
     target_val = "0" if args.disable else "1"
     action_name = "关闭" if args.disable else "开启"
 
     try:
-        print(f"[1/5] 正在登录 {client.base_url}/login.cgi (账号: {args.user}) ...")
-        if not client.login(args.user, password):
-            print(
-                "[错误] 登录失败：账号密码不正确，或光猫管理地址/端口不是 8080。",
-                file=sys.stderr,
-            )
+        if not ensure_superadmin_session(client, args):
             return 2
-        print("      登录成功")
 
         print("[2/5] 正在读取设备 MAC (web_get_brmad) ...")
         mac = client.get_mac()

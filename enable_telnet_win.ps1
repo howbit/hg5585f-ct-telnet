@@ -4,7 +4,9 @@
   纯 .NET HTTP + AES-128-CBC 实现，无需安装 Python 或任何第三方依赖。
 
   原理:
-    1. POST /login.cgi 登录 8080 原厂 Web 界面（会话按客户端 IP 绑定）
+    1. GET /cgi-bin/ajax?ajaxmethod=get_login_user 检查当前客户端 IP 是否已有超管会话 (login_user == "2")
+       - 若未登录：传入 -WebPass 时先兼容尝试旧版 POST /login.cgi；若不适用（如新版 DO_WEB_LOGIN 固件）
+         或未传密码，则自动拉起系统浏览器打开 /html/login.html，人工完成一次超密登录即可（会话按 IP 绑定，不依赖 Cookie）
     2. GET /cgi-bin/ajax?ajaxmethod=web_get_brmad 读取设备 MAC（大写）
     3. 派生 AES-128-CBC 参数:
          sha256(MAC大写) 十六进制串中，iv = 前 16 位，key = 第 32~48 位
@@ -12,10 +14,10 @@
     5. 将 set_services 请求用 AES-128-CBC + PKCS7 加密并转为小写 hex，POST 到 /cgi-bin/ajax
 
   用法:
-    开启 Telnet（交互输入超密）:
+    开启 Telnet（自动检测会话，未登录时弹出浏览器登录）:
       powershell -ExecutionPolicy Bypass -File .\enable_telnet_win.ps1
-    指定参数开启:
-      powershell -ExecutionPolicy Bypass -File .\enable_telnet_win.ps1 -RouterIP 192.168.1.1 -Port 8080 -WebUser telecomadmin -WebPass "YOUR_PASSWORD"
+    指定地址/端口:
+      powershell -ExecutionPolicy Bypass -File .\enable_telnet_win.ps1 -RouterIP 192.168.1.1 -Port 8080
     关闭 Telnet:
       powershell -ExecutionPolicy Bypass -File .\enable_telnet_win.ps1 -Disable
 #>
@@ -25,6 +27,7 @@ param(
     [string]$WebUser = "telecomadmin",
     [string]$WebPass = "",
     [switch]$Disable,
+    [switch]$NoBrowser,
     [int]$TelnetPort = 23
 )
 
@@ -34,17 +37,6 @@ try { [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy 
 try { [System.Net.ServicePointManager]::Expect100Continue = $false } catch { }
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
 
-if ([string]::IsNullOrEmpty($WebPass)) {
-    $sec = Read-Host "请输入 ${WebUser}@${RouterIP}:${Port} 的 Web 超密" -AsSecureString
-    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-    try {
-        $WebPass = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-    }
-    finally {
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-    }
-}
-
 $BaseUrl = if ($Port -eq 80) { "http://${RouterIP}" } else { "http://${RouterIP}:${Port}" }
 $UA = "Mozilla/5.0"
 $TargetVal = if ($Disable) { "0" } else { "1" }
@@ -53,6 +45,18 @@ $ActionLabel = if ($Disable) { "关闭" } else { "开启" }
 function Write-Step([string]$Text) { Write-Host $Text -ForegroundColor Cyan }
 function Write-Ok([string]$Text)   { Write-Host $Text -ForegroundColor Green }
 function Write-Err([string]$Text)  { Write-Host $Text -ForegroundColor Red }
+
+function Get-LoginUserRole {
+    param([string]$Url)
+    try {
+        $resp = Invoke-RestMethod -Uri "$Url/cgi-bin/ajax?ajaxmethod=get_login_user" `
+            -Method Get -UseBasicParsing -UserAgent $UA -TimeoutSec 8
+        return ([string]$resp.login_user).Trim()
+    }
+    catch {
+        return ""
+    }
+}
 
 function Get-AesHex {
     param([string]$PlainText, [string]$Key, [string]$IV)
@@ -122,22 +126,50 @@ Write-Host "光猫地址: $BaseUrl"
 Write-Host ""
 
 try {
-    # ---------- [1/5] 登录 Web ----------
-    Write-Step "[1/5] 登录 Web 界面 ($WebUser) ..."
-    $loginBody = @{ username = $WebUser; psd = $WebPass }
-    $login = Invoke-WebRequest -Uri "$BaseUrl/login.cgi" -Method Post -Body $loginBody `
-        -UseBasicParsing -SessionVariable webSession -UserAgent $UA -TimeoutSec 10
+    # ---------- [1/5] 检查或建立超管会话 ----------
+    Write-Step "[1/5] 检查 Web 超管登录状态 (get_login_user) ..."
+    $role = Get-LoginUserRole -Url $BaseUrl
 
-    if (($login.StatusCode -ne 200) -or ($login.Content -notmatch 'main(_[A-Za-z0-9]+)?\.html')) {
-        Write-Err "[1/5] 登录失败：账号密码不对，或光猫地址/端口不对。"
-        exit 2
+    if ($role -eq "2") {
+        Write-Host "      当前客户端 IP 已有超管会话 (login_user=2)，跳过登录。" -ForegroundColor Green
     }
-    Write-Host "      登录成功" -ForegroundColor Green
+    else {
+        # 若显式传入了 -WebPass，先尝试兼容旧版 /login.cgi
+        if (-not [string]::IsNullOrEmpty($WebPass)) {
+            Write-Host "      尝试旧版 /login.cgi 登录 ($WebUser) ..." -ForegroundColor DarkGray
+            try {
+                $loginBody = @{ username = $WebUser; psd = $WebPass }
+                $null = Invoke-WebRequest -Uri "$BaseUrl/login.cgi" -Method Post -Body $loginBody `
+                    -UseBasicParsing -UserAgent $UA -TimeoutSec 10
+                $role = Get-LoginUserRole -Url $BaseUrl
+            }
+            catch {
+                $role = ""
+            }
+        }
+
+        if ($role -ne "2") {
+            $loginUrl = "$BaseUrl/html/login.html"
+            Write-Host ""
+            Write-Host "      当前未处于超管登录状态 (login_user=$role)。" -ForegroundColor Yellow
+            Write-Host "      请用浏览器打开 $loginUrl 并使用超管账号 ($WebUser) 登录。" -ForegroundColor Yellow
+            if (-not $NoBrowser) {
+                try { Start-Process $loginUrl } catch { }
+            }
+            $null = Read-Host "      在浏览器登录成功后，回到此窗口按回车继续"
+            $role = Get-LoginUserRole -Url $BaseUrl
+            if ($role -ne "2") {
+                Write-Err "[1/5] 仍未检测到超管会话 (login_user=$role)。请确认已在同主机浏览器完成超管登录。"
+                exit 2
+            }
+        }
+        Write-Host "      超管会话已就绪 (login_user=2)" -ForegroundColor Green
+    }
 
     # ---------- [2/5] 读取 MAC ----------
     Write-Step "[2/5] 读取设备 MAC (web_get_brmad) ..."
     $macResp = Invoke-RestMethod -Uri "$BaseUrl/cgi-bin/ajax?ajaxmethod=web_get_brmad" `
-        -Method Get -WebSession $webSession -UseBasicParsing -UserAgent $UA -TimeoutSec 10
+        -Method Get -UseBasicParsing -UserAgent $UA -TimeoutSec 10
     $mac = ([string]$macResp.brmad).Trim().ToUpperInvariant()
     if ($mac.Length -lt 6) {
         Write-Err "[2/5] 读取 MAC 失败。"
@@ -164,7 +196,7 @@ try {
     # ---------- [4/5] 取 sessionid ----------
     Write-Step "[4/5] 获取一次性 sessionid (web_get_refresh_sessionid) ..."
     $sidResp = Invoke-RestMethod -Uri "$BaseUrl/cgi-bin/ajax?ajaxmethod=web_get_refresh_sessionid" `
-        -Method Get -WebSession $webSession -UseBasicParsing -UserAgent $UA -TimeoutSec 10
+        -Method Get -UseBasicParsing -UserAgent $UA -TimeoutSec 10
     $sid = ([string]$sidResp.sessionid).Trim()
     if (-not $sid) {
         Write-Err "[4/5] 取 sessionid 失败。"
@@ -178,7 +210,7 @@ try {
     $encHex   = Get-AesHex -PlainText $plainReq -Key $key -IV $iv
 
     $resp = Invoke-WebRequest -Uri "$BaseUrl/cgi-bin/ajax" -Method Post -Body $encHex `
-        -ContentType "application/x-www-form-urlencoded" -WebSession $webSession `
+        -ContentType "application/x-www-form-urlencoded" `
         -UseBasicParsing -UserAgent $UA -TimeoutSec 10
     $respText = ([string]$resp.Content).Trim()
 
@@ -229,7 +261,7 @@ try {
 catch {
     Write-Err ""
     Write-Err "出错了: $($_.Exception.Message)"
-    Write-Host "请检查: 1) 电脑能打开 $BaseUrl  2) Web 超级管理员密码是否正确" -ForegroundColor Yellow
+    Write-Host "请检查: 1) 电脑能打开 $BaseUrl  2) 是否已完成超管登录" -ForegroundColor Yellow
     Write-Host ""
     exit 9
 }
